@@ -434,7 +434,7 @@ def due_weekly(today, now):
     end = today - timedelta(days=today.weekday() + 1)     # most recent Sunday before today
     start = end - timedelta(days=6)
     ready = today > end + timedelta(days=1) or now.hour >= LEADERBOARD_HOUR_ET
-    fresh = (today - end).days <= 2
+    fresh = today.weekday() == 0          # Mondays only
     return (start, end) if ready and fresh else None
 
 
@@ -442,7 +442,7 @@ def due_monthly(today, now):
     end = today.replace(day=1) - timedelta(days=1)
     start = end.replace(day=1)
     ready = today.day > 1 or now.hour >= LEADERBOARD_HOUR_ET
-    fresh = today.day <= 3
+    fresh = today.day == 1                # the 1st only
     return (start, end) if ready and fresh else None
 
 
@@ -524,5 +524,7 @@ if __name__ == "__main__":
                     help="YYYY-MM-DD. games: that night's games. weekly/monthly: treat this as today.")
     ap.add_argument("--team", default=os.environ.get("TEAM") or "",
                     help="Only this team's game summary, e.g. WSH (for testing).")
+    args = ap.parse_args()
+    run(args.task, args.date.strip(), args.team.strip() or None)
     args = ap.parse_args()
     run(args.task, args.date.strip(), args.team.strip() or None)
