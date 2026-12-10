@@ -5,8 +5,9 @@ What it does, each time GitHub runs it:
   1. Game summaries: for every final game on pasttheeyetest.com's game cards, one post
      per team with that team's summary and its game card image (rendered from the site's
      own "Save as PNG" button).
-     In "watch" mode it checks the site every minute, so each team posts within about a
-     minute of its card going final, and hands off to a fresh run until the night is done.
+     In "watch" mode it runs around the clock: it checks the site every minute, so each team
+     posts within about a minute of its card going final, and before GitHub's 6-hour limit it
+     starts its own replacement. Scheduled starts in bot.yml are only a backup.
   2. Weekly leaders (Mondays, from 10am ET): total GAR leaders for the past Mon-Sun.
   3. Monthly leaders (the 1st, from 10am ET): total GAR leaders for the past month.
 
@@ -442,34 +443,44 @@ def hand_off():
 
 
 def watch(state, x, renderer):
+    """Run until close to GitHub's 6-hour limit, then start the next run. Never needs a person."""
     stop_at = time.time() + WATCH_MINUTES * 60
     last_seen = None
     last_check = 0
+    finished_logged = None
     log(f"Watching for final game cards every {WATCH_EVERY_SECONDS}s for up to {WATCH_MINUTES} min.")
-    while True:
-        now = datetime.now(ET)
-        night = game_night(now)
-        try:
-            idx = get_json(f"{SITE_DATA}/index.json", fresh=True)
-            stamp = idx.get("updated")
-            if stamp != last_seen or time.time() - last_check > 10 * 60:
-                for d in (night - timedelta(days=1), night):
-                    if d.isoformat() >= state.get("since", ""):
-                        do_games(d.isoformat(), state, x, renderer, quiet=stamp == last_seen)
-                if stamp != last_seen:
-                    log(f"{now:%H:%M} ET: site updated ({stamp}).")
-                last_seen, last_check = stamp, time.time()
-                if night_finished(night.isoformat(), state):
-                    log(f"{now:%H:%M} ET: every game on {night} is final and posted. Done for the night.")
-                    return
-        except SystemExit:
-            raise
-        except Exception as e:
-            log(f"{now:%H:%M} ET: check failed ({str(e).splitlines()[0]}); trying again.")
-        if time.time() + WATCH_EVERY_SECONDS > stop_at:
-            hand_off()
-            return
-        time.sleep(WATCH_EVERY_SECONDS)
+    try:
+        while time.time() + WATCH_EVERY_SECONDS < stop_at:
+            now = datetime.now(ET)
+            night = game_night(now)
+            try:
+                idx = get_json(f"{SITE_DATA}/index.json", fresh=True)
+                stamp = idx.get("updated")
+                if stamp != last_seen or time.time() - last_check > 10 * 60:
+                    if stamp != last_seen and last_seen is not None:
+                        log(f"{now:%H:%M} ET: site updated ({stamp}).")
+                    for d in (night - timedelta(days=1), night):
+                        if d.isoformat() >= state.get("since", ""):
+                            do_games(d.isoformat(), state, x, renderer, quiet=stamp == last_seen)
+                    last_seen, last_check = stamp, time.time()
+                    if finished_logged != night and night_finished(night.isoformat(), state):
+                        log(f"{now:%H:%M} ET: every game on {night} is final and posted.")
+                        finished_logged = night
+                leaderboards(now.date(), now, state, x)
+            except SystemExit:
+                raise
+            except Exception as e:
+                log(f"{now:%H:%M} ET: check failed ({str(e).splitlines()[0]}); trying again.")
+            time.sleep(WATCH_EVERY_SECONDS)
+    except SystemExit:
+        raise           # e.g. the X sign-in is broken: stop rather than restart in a loop
+    finally:
+        ran = WATCH_MINUTES * 60 - (stop_at - time.time())
+        if sys.exc_info()[0] is not SystemExit:
+            if ran >= 20 * 60:
+                hand_off()
+            else:
+                log("This run ended early, so it won't start another; the backup schedule will.")
 
 
 # ---------------------------------------------------------------- weekly / monthly leaders
@@ -538,6 +549,23 @@ def due_monthly(today, now):
     return (start, end) if ready and fresh else None
 
 
+def leaderboards(today, now, state, x, forced=False, kinds=("weekly", "monthly")):
+    if "weekly" in kinds:
+        sunday = today - timedelta(days=today.weekday() + 1)
+        w = (sunday - timedelta(days=6), sunday) if forced else due_weekly(today, now)
+        if w and (forced or w[0].isoformat() not in state.get("weekly", {})):
+            start, end = w
+            do_leaderboard("weekly", start.isoformat(),
+                           f"Weekly GAR leaders · {short_range(start, end)}", start, end, state, x)
+    if "monthly" in kinds:
+        last = today.replace(day=1) - timedelta(days=1)
+        m = (last.replace(day=1), last) if forced else due_monthly(today, now)
+        if m and (forced or m[0].strftime("%Y-%m") not in state.get("monthly", {})):
+            start, end = m
+            do_leaderboard("monthly", start.strftime("%Y-%m"),
+                           f"{start.strftime('%B')} GAR leaders", start, end, state, x)
+
+
 # ---------------------------------------------------------------- main
 def run(task, date_override, only_team):
     state = load_state()
@@ -579,21 +607,9 @@ def run(task, date_override, only_team):
                 attempt(f"games {d}", do_games, d.isoformat(), state, x, renderer,
                         forced=forced, only_team=only_team)
 
-        if task in ("auto", "weekly"):
-            sunday = today - timedelta(days=today.weekday() + 1)
-            w = (sunday - timedelta(days=6), sunday) if forced else due_weekly(today, now)
-            if w:
-                start, end = w
-                attempt("weekly", do_leaderboard, "weekly", start.isoformat(),
-                        f"Weekly GAR leaders · {short_range(start, end)}", start, end, state, x)
-
-        if task in ("auto", "monthly"):
-            last = today.replace(day=1) - timedelta(days=1)
-            m = (last.replace(day=1), last) if forced else due_monthly(today, now)
-            if m:
-                start, end = m
-                attempt("monthly", do_leaderboard, "monthly", start.strftime("%Y-%m"),
-                        f"{start.strftime('%B')} GAR leaders", start, end, state, x)
+        if task in ("auto", "weekly", "monthly"):
+            attempt("leaderboards", leaderboards, today, now, state, x, forced=forced,
+                    kinds=("weekly", "monthly") if task == "auto" else (task,))
     finally:
         renderer.close()
 
