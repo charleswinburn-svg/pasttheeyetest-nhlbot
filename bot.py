@@ -5,6 +5,8 @@ What it does, each time GitHub runs it:
   1. Game summaries: for every final game on pasttheeyetest.com's game cards, one post
      per team with that team's summary and its game card image (rendered from the site's
      own "Save as PNG" button).
+     In "watch" mode it checks the site every minute, so each team posts within about a
+     minute of its card going final, and hands off to a fresh run until the night is done.
   2. Weekly leaders (Mondays, from 10am ET): total GAR leaders for the past Mon-Sun.
   3. Monthly leaders (the 1st, from 10am ET): total GAR leaders for the past month.
 
@@ -40,6 +42,10 @@ LEADERBOARD_HOUR_ET = 10     # weekly / monthly posts go out from this hour on
 MAX_LEN = 280                # X's limit for accounts without Premium
 IMAGE_TRIES = 3              # after this many failed image renders, post the summary without the image
 KEEPALIVE_DAYS = 14          # refresh the X sign-in at least this often, even with nothing to post
+WATCH_EVERY_SECONDS = 60     # watch mode: how often to check the site for newly final game cards
+WATCH_MINUTES = int(os.environ.get("WATCH_MINUTES") or 340)   # watch mode: hand off to a new run after this
+NIGHT_STARTS_HOUR_ET = 10    # before this hour, "tonight" still means last night's games
+NHL_SCORE_URL = "https://api-web.nhle.com/v1/score/{d}"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(HERE, "state.json")
@@ -56,8 +62,12 @@ def log(*args):
 
 
 # ---------------------------------------------------------------- helpers
-def get_json(url, allow_missing=False):
-    r = HTTP.get(url, timeout=30)
+def get_json(url, allow_missing=False, fresh=False):
+    if fresh:   # skip any cached copy so new game cards show up right away
+        url += ("&" if "?" in url else "?") + f"v={int(time.time())}"
+        r = HTTP.get(url, timeout=30, headers={"Cache-Control": "no-cache", "Pragma": "no-cache"})
+    else:
+        r = HTTP.get(url, timeout=30)
     if allow_missing and r.status_code == 404:
         return None
     r.raise_for_status()
@@ -127,6 +137,24 @@ def save_state(state):
     with open(STATE_FILE, "w") as f:
         json.dump(state, f, indent=2, sort_keys=True)
         f.write("\n")
+    push_state()
+
+
+def push_state():
+    """On GitHub, commit state.json right away so a long watch run never loses track of a post."""
+    if not os.environ.get("GITHUB_ACTIONS"):
+        return
+    import subprocess
+    git = lambda *a: subprocess.run(["git", *a], cwd=HERE, capture_output=True, text=True)
+    git("add", "state.json")
+    if git("diff", "--cached", "--quiet").returncode == 0:
+        return
+    git("commit", "-q", "-m", "Update bot state")
+    for _ in range(3):
+        if git("push", "-q").returncode == 0:
+            return
+        git("pull", "-q", "--rebase")
+    log("Warning: couldn't push state.json (will try again at the end of the run).")
 
 
 # ---------------------------------------------------------------- X
@@ -148,9 +176,10 @@ class X:
     def __init__(self, state):
         self.state = state
         self.token = None
+        self.token_at = 0
 
     def access_token(self):
-        if self.token:
+        if self.token and time.time() - self.token_at < 90 * 60:   # X access tokens last 2 hours
             return self.token
         cid = os.environ.get("X_CLIENT_ID", "")
         secret = os.environ.get("X_CLIENT_SECRET", "")
@@ -179,6 +208,7 @@ class X:
         self.state["last_refresh"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         save_state(self.state)
         self.token = tok["access_token"]
+        self.token_at = time.time()
         return self.token
 
     def upload_image(self, path):
@@ -344,14 +374,15 @@ def team_summary(game, side):
     return "\n".join(lines)
 
 
-def do_games(d, state, x, renderer, forced=False, only_team=None):
-    day = get_json(f"{SITE_DATA}/{d}.json", allow_missing=True)
+def do_games(d, state, x, renderer, forced=False, only_team=None, quiet=False):
+    day = get_json(f"{SITE_DATA}/{d}.json", allow_missing=True, fresh=True)
     if not day:
         log(f"{d}: no game cards on the site yet.")
         return
     games = [g for g in day.get("games", []) if regular_or_playoff(g)]
     finals = [g for g in games if g.get("final")]
-    log(f"{d}: {len(finals)}/{len(games)} game cards final.")
+    if not quiet:
+        log(f"{d}: {len(finals)}/{len(games)} game cards final.")
     posted = state.setdefault("games", {})
     for g in finals:
         for side in ("away", "home"):
@@ -378,6 +409,67 @@ def do_games(d, state, x, renderer, forced=False, only_team=None):
             rec["id"] = x.post(text, image=image)
             posted[key] = rec
             save_state(state)
+
+
+# ---------------------------------------------------------------- watch mode
+def game_night(now):
+    return now.date() if now.hour >= NIGHT_STARTS_HOUR_ET else now.date() - timedelta(days=1)
+
+
+def night_finished(d, state):
+    """True once every game that night is over (NHL feed) and both teams of each have been posted."""
+    nhl = get_json(NHL_SCORE_URL.format(d=d))
+    games = [g for g in nhl.get("games", []) if g.get("gameType") in (2, 3)]
+    over = lambda g: g.get("gameState") in ("FINAL", "OFF") or g.get("gameScheduleState") in ("PPD", "CNCL", "SUSP")
+    if not all(over(g) for g in games):
+        return False
+    played = {g["id"] for g in games if g.get("gameState") in ("FINAL", "OFF") and g.get("gameScheduleState", "OK") == "OK"}
+    posted = state.get("games", {})
+    return all(posted.get(f"{gid}-{side}", {}).get("id") for gid in played for side in ("away", "home"))
+
+
+def hand_off():
+    """Start a fresh watch run to carry on (GitHub stops a run after 6 hours)."""
+    if not os.environ.get("GITHUB_ACTIONS"):
+        return
+    import subprocess
+    res = subprocess.run(
+        ["gh", "workflow", "run", "bot.yml", "--repo", os.environ["GITHUB_REPOSITORY"],
+         "-f", "task=watch", "-f", f"dry_run={'true' if DRY_RUN else 'false'}"],
+        capture_output=True, text=True, env=dict(os.environ, GH_TOKEN=os.environ.get("GITHUB_TOKEN", "")),
+    )
+    log("Handed off to a new watch run." if res.returncode == 0 else f"Couldn't start the next watch run: {res.stderr.strip()}")
+
+
+def watch(state, x, renderer):
+    stop_at = time.time() + WATCH_MINUTES * 60
+    last_seen = None
+    last_check = 0
+    log(f"Watching for final game cards every {WATCH_EVERY_SECONDS}s for up to {WATCH_MINUTES} min.")
+    while True:
+        now = datetime.now(ET)
+        night = game_night(now)
+        try:
+            idx = get_json(f"{SITE_DATA}/index.json", fresh=True)
+            stamp = idx.get("updated")
+            if stamp != last_seen or time.time() - last_check > 10 * 60:
+                for d in (night - timedelta(days=1), night):
+                    if d.isoformat() >= state.get("since", ""):
+                        do_games(d.isoformat(), state, x, renderer, quiet=stamp == last_seen)
+                if stamp != last_seen:
+                    log(f"{now:%H:%M} ET: site updated ({stamp}).")
+                last_seen, last_check = stamp, time.time()
+                if night_finished(night.isoformat(), state):
+                    log(f"{now:%H:%M} ET: every game on {night} is final and posted. Done for the night.")
+                    return
+        except SystemExit:
+            raise
+        except Exception as e:
+            log(f"{now:%H:%M} ET: check failed ({str(e).splitlines()[0]}); trying again.")
+        if time.time() + WATCH_EVERY_SECONDS > stop_at:
+            hand_off()
+            return
+        time.sleep(WATCH_EVERY_SECONDS)
 
 
 # ---------------------------------------------------------------- weekly / monthly leaders
@@ -476,6 +568,9 @@ def run(task, date_override, only_team):
             log(f"ERROR in {label}: {e}")
 
     try:
+        if task == "watch":
+            watch(state, x, renderer)
+
         if task in ("auto", "games"):
             dates = [today] if forced else [today - timedelta(days=1), today]
             for d in dates:
@@ -519,12 +614,10 @@ def run(task, date_override, only_team):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--task", default=os.environ.get("TASK") or "auto",
-                    choices=["auto", "games", "weekly", "monthly"])
+                    choices=["auto", "games", "weekly", "monthly", "watch"])
     ap.add_argument("--date", default=os.environ.get("DATE_OVERRIDE") or "",
                     help="YYYY-MM-DD. games: that night's games. weekly/monthly: treat this as today.")
     ap.add_argument("--team", default=os.environ.get("TEAM") or "",
                     help="Only this team's game summary, e.g. WSH (for testing).")
-    args = ap.parse_args()
-    run(args.task, args.date.strip(), args.team.strip() or None)
     args = ap.parse_args()
     run(args.task, args.date.strip(), args.team.strip() or None)
