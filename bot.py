@@ -43,14 +43,16 @@ LEADERBOARD_HOUR_ET = 10     # weekly / monthly posts go out from this hour on
 MAX_LEN = 280                # X's limit for accounts without Premium
 IMAGE_TRIES = 3              # after this many failed image renders, post the summary without the image
 KEEPALIVE_DAYS = 14          # refresh the X sign-in at least this often, even with nothing to post
-WATCH_EVERY_SECONDS = 60     # watch mode: how often to check the site for newly final game cards
+WATCH_EVERY_SECONDS = int(os.environ.get("WATCH_EVERY_SECONDS") or 60)  # watch mode: how often to check the site
 WATCH_MINUTES = int(os.environ.get("WATCH_MINUTES") or 340)   # watch mode: hand off to a new run after this
 NIGHT_STARTS_HOUR_ET = 10    # before this hour, "tonight" still means last night's games
 NHL_SCORE_URL = "https://api-web.nhle.com/v1/score/{d}"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-STATE_FILE = os.path.join(HERE, "state.json")
-PREVIEW_DIR = os.path.join(HERE, "previews")
+STATE_FILE = os.environ.get("STATE_FILE") or os.path.join(HERE, "state.json")
+PREVIEW_DIR = os.environ.get("PREVIEW_DIR") or os.path.join(HERE, "previews")
+# On your own server the newest X refresh token lives in this file (on GitHub it's a repo secret).
+X_TOKEN_FILE = os.environ.get("X_TOKEN_FILE", "")
 DRY_RUN = os.environ.get("DRY_RUN", "true").strip().lower() != "false"
 
 HTTP = requests.Session()
@@ -180,6 +182,9 @@ class X:
         self.token_at = 0
         # X replaces the refresh token every time it's used, so always keep the newest one here.
         self.refresh = os.environ.get("X_REFRESH_TOKEN", "")
+        if X_TOKEN_FILE and os.path.exists(X_TOKEN_FILE):
+            with open(X_TOKEN_FILE) as f:
+                self.refresh = f.read().strip()
 
     def access_token(self):
         if self.token and time.time() - self.token_at < 90 * 60:   # X access tokens last 2 hours
@@ -188,7 +193,7 @@ class X:
         secret = os.environ.get("X_CLIENT_SECRET", "")
         refresh = self.refresh
         if not (cid and secret and refresh):
-            raise SystemExit("Missing X_CLIENT_ID, X_CLIENT_SECRET or X_REFRESH_TOKEN secret.")
+            raise SystemExit("Missing X_CLIENT_ID, X_CLIENT_SECRET or the X refresh token.")
         r = HTTP.post(
             f"{X_API}/oauth2/token",
             auth=(cid, secret),
@@ -204,8 +209,15 @@ class X:
         if tok.get("refresh_token"):
             self.refresh = tok["refresh_token"]
             try:
-                save_refresh_token(tok["refresh_token"])
-            except RuntimeError as e:
+                if X_TOKEN_FILE:
+                    tmp = X_TOKEN_FILE + ".tmp"
+                    with open(tmp, "w") as f:
+                        f.write(tok["refresh_token"])
+                    os.chmod(tmp, 0o600)
+                    os.replace(tmp, X_TOKEN_FILE)
+                else:
+                    save_refresh_token(tok["refresh_token"])
+            except (RuntimeError, OSError) as e:
                 # Keep going (the access token works for 2 hours) but fail the run so GitHub emails you.
                 ERRORS.append(f"{e} Run the Colab notebook again and update X_REFRESH_TOKEN.")
                 log("ERROR:", ERRORS[-1])
