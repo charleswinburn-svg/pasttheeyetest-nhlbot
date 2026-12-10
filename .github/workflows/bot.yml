@@ -2,17 +2,19 @@ name: NHL bot
 
 on:
   schedule:
-    # GitHub uses UTC. These cover about 4pm-4am Eastern, every 15 minutes, to catch each game as it finishes.
-    - cron: "4,19,34,49 21-23 * * *"
-    - cron: "4,19,34,49 0-8 * * *"
-    # Once a day at 10:07am Eastern (11:07am in summer) for the weekly and monthly leaderboards.
+    # GitHub uses UTC. Once a day at 10:07am Eastern (11:07am in summer): weekly and monthly leaderboards.
     - cron: "7 15 * * *"
+    # 11:50am and 5:50pm Eastern: start watching for final game cards. A watch run checks the site every
+    # minute and starts its own replacement before GitHub's 6-hour limit, until every game that night
+    # is posted. The 5:50pm one is a backup in case the first didn't start.
+    - cron: "50 16 * * *"
+    - cron: "50 22 * * *"
   workflow_dispatch:
     inputs:
       task:
         description: "What to run"
         type: choice
-        options: [auto, games, weekly, monthly]
+        options: [auto, watch, games, weekly, monthly]
         default: auto
       date:
         description: "Date to test, YYYY-MM-DD (optional)"
@@ -29,6 +31,7 @@ on:
 
 permissions:
   contents: write
+  actions: write    # lets a watch run start the next one
 
 concurrency:
   group: nhl-bot
@@ -37,7 +40,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
 
@@ -48,6 +51,11 @@ jobs:
 
       - run: pip install -r requirements.txt
 
+      - name: Set up git for saving state
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
       - name: Run bot
         env:
           X_CLIENT_ID: ${{ secrets.X_CLIENT_ID }}
@@ -57,13 +65,14 @@ jobs:
           # Manual runs use the checkbox. Scheduled runs stay in preview until you add a
           # repository variable DRY_RUN = false (Settings > Secrets and variables > Actions > Variables).
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) || vars.DRY_RUN || 'true' }}
-          TASK: ${{ inputs.task }}
+          TASK: ${{ github.event_name == 'schedule' && (github.event.schedule == '7 15 * * *' && 'auto' || 'watch') || inputs.task }}
+          GITHUB_TOKEN: ${{ github.token }}
           DATE_OVERRIDE: ${{ inputs.date }}
           TEAM: ${{ inputs.team }}
         run: python bot.py
 
       - name: Keep the game card images from manual runs
-        if: always() && github.event_name == 'workflow_dispatch'
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.dry_run
         uses: actions/upload-artifact@v4
         with:
           name: game-card-images
@@ -75,8 +84,6 @@ jobs:
         if: always()
         run: |
           if [[ -n "$(git status --porcelain state.json)" ]]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add state.json
             git commit -m "Update bot state"
             git pull --rebase
