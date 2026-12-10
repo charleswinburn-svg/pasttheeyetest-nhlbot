@@ -178,13 +178,15 @@ class X:
         self.state = state
         self.token = None
         self.token_at = 0
+        # X replaces the refresh token every time it's used, so always keep the newest one here.
+        self.refresh = os.environ.get("X_REFRESH_TOKEN", "")
 
     def access_token(self):
         if self.token and time.time() - self.token_at < 90 * 60:   # X access tokens last 2 hours
             return self.token
         cid = os.environ.get("X_CLIENT_ID", "")
         secret = os.environ.get("X_CLIENT_SECRET", "")
-        refresh = os.environ.get("X_REFRESH_TOKEN", "")
+        refresh = self.refresh
         if not (cid and secret and refresh):
             raise SystemExit("Missing X_CLIENT_ID, X_CLIENT_SECRET or X_REFRESH_TOKEN secret.")
         r = HTTP.post(
@@ -200,6 +202,7 @@ class X:
             )
         tok = r.json()
         if tok.get("refresh_token"):
+            self.refresh = tok["refresh_token"]
             try:
                 save_refresh_token(tok["refresh_token"])
             except RuntimeError as e:
