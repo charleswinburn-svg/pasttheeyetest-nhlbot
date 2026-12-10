@@ -2,13 +2,10 @@ name: NHL bot
 
 on:
   schedule:
-    # GitHub uses UTC. Once a day at 10:07am Eastern (11:07am in summer): weekly and monthly leaderboards.
-    - cron: "7 15 * * *"
-    # 11:50am and 5:50pm Eastern: start watching for final game cards. A watch run checks the site every
-    # minute and starts its own replacement before GitHub's 6-hour limit, until every game that night
-    # is posted. The 5:50pm one is a backup in case the first didn't start.
-    - cron: "50 16 * * *"
-    - cron: "50 22 * * *"
+    # The bot keeps itself running: each watch run starts the next one before GitHub's 6-hour limit.
+    # These scheduled starts are only a backup, in case that chain ever breaks. If a watch run is
+    # already going, the extra start just waits and is then dropped.
+    - cron: "17 */4 * * *"
   workflow_dispatch:
     inputs:
       task:
@@ -65,7 +62,7 @@ jobs:
           # Manual runs use the checkbox. Scheduled runs stay in preview until you add a
           # repository variable DRY_RUN = false (Settings > Secrets and variables > Actions > Variables).
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) || vars.DRY_RUN || 'true' }}
-          TASK: ${{ github.event_name == 'schedule' && (github.event.schedule == '7 15 * * *' && 'auto' || 'watch') || inputs.task }}
+          TASK: ${{ github.event_name == 'schedule' && 'watch' || inputs.task }}
           GITHUB_TOKEN: ${{ github.token }}
           DATE_OVERRIDE: ${{ inputs.date }}
           TEAM: ${{ inputs.team }}
