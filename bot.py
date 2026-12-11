@@ -11,6 +11,7 @@ What it does, each time GitHub runs it:
   2. Weekly leaders (Mondays, from 10am ET): a WAR leaderboard graphic (leaderboard_card.py)
      for the past Mon-Sun: top 5 forwards, defensemen and goalies.
   3. Monthly leaders (the 1st, from 10am ET): the same graphic for the past month.
+  4. Daily leaders (every day, from 11am ET): the same graphic in GAR for the previous day's games.
 
 Everything is idempotent: what has been posted is recorded in state.json, so running
 it every 15 minutes never double-posts.
@@ -42,6 +43,7 @@ GOALS_PER_WIN = 6.04         # the site's GAR -> WAR conversion; leaderboards ar
 TOP_SKATERS = 10             # weekly / monthly skater leaders (fewer if it won't fit)
 TOP_GOALIES = 5              # weekly / monthly goalie leaders
 LEADERBOARD_HOUR_ET = 10     # weekly / monthly posts go out from this hour on
+DAILY_HOUR_ET = 11           # the daily GAR leaders (previous day's games) go out from this hour on
 MAX_LEN = 280                # X's limit for accounts without Premium
 IMAGE_TRIES = 3              # after this many failed image renders, post the summary without the image
 KEEPALIVE_DAYS = 14          # refresh the X sign-in at least this often, even with nothing to post
@@ -523,28 +525,26 @@ def gar_totals(start, end):
     return totals
 
 
-def leader_posts(title, totals):
+def leader_posts(title, totals, unit="WAR"):
     skaters = sorted((t for t in totals.values() if t["pos"] != "G"), key=lambda t: t["gar"], reverse=True)
     goalies = sorted((t for t in totals.values() if t["pos"] == "G"), key=lambda t: t["gar"], reverse=True)
-    line = lambda i, t: f"{i}. {t['full']} ({t['team']}) {t['gar'] / GOALS_PER_WIN:+.2f} WAR · {t['gp']} GP"
-    s = fit(f"📊 {title}: skaters\nTotal WAR (wins above replacement)\n",
+    per = GOALS_PER_WIN if unit == "WAR" else 1.0
+    line = lambda i, t: f"{i}. {t['full']} ({t['team']}) {t['gar'] / per:+.2f} {unit} · {t['gp']} GP"
+    long_name = "wins above replacement" if unit == "WAR" else "goals above replacement"
+    s = fit(f"📊 {title}: skaters\nTotal {unit} ({long_name})\n",
             [line(i, t) for i, t in enumerate(skaters[:TOP_SKATERS], 1)])
     g = fit(f"📊 {title}: goalies\n", [line(i, t) for i, t in enumerate(goalies[:TOP_GOALIES], 1)])
     return [p for p in (s, g) if p]
 
 
 def leaderboard_caption(kind, start, end, sections):
-    """e.g. "Weekly WAR leaders: Nov 30 – Dec 6" plus the top forward, defenseman and goalie."""
+    """Two lines: "Daily GAR leaders" / "Dec 10", "Weekly WAR leaders" / "Nov 30 – Dec 6",
+    or "Monthly WAR leaders" / "November 2026"."""
+    if kind == "daily":
+        return f"Daily GAR leaders\n{start.strftime('%b')} {start.day}"
     if kind == "weekly":
-        head = f"Weekly WAR leaders: {short_range(start, end).replace('–', ' – ')}"
-    else:
-        head = f"{start.strftime('%B')} WAR leaders"
-    lines = [head, ""]
-    for label, (rows, _) in zip(("Top forward", "Top defenseman", "Top goalie"), sections):
-        if rows:
-            p = rows[0]
-            lines.append(f"{label}: {p['full']} ({p['team']}), {p['war']:+.2f} WAR")
-    return fit(lines[0] + "\n", lines[2:]) or lines[0]
+        return f"Weekly WAR leaders\n{short_range(start, end).replace('–', ' – ')}"
+    return f"Monthly WAR leaders\n{start.strftime('%B %Y')}"
 
 
 def do_leaderboard(kind, key, title, start, end, state, x):
@@ -575,7 +575,7 @@ def do_leaderboard(kind, key, title, start, end, state, x):
         log(f"{kind} {key}: couldn't make the leaderboard graphic ({str(e).splitlines()[0]}); posting text instead.")
 
     totals = gar_totals(start, end)
-    posts = leader_posts(title, totals) if totals else []
+    posts = leader_posts(title, totals, "GAR" if kind == "daily" else "WAR") if totals else []
     if posts:
         book[key] = x.thread(posts)
     else:
@@ -600,7 +600,14 @@ def due_monthly(today, now):
     return (start, end) if ready and fresh else None
 
 
-def leaderboards(today, now, state, x, forced=False, kinds=("weekly", "monthly")):
+def leaderboards(today, now, state, x, forced=False, kinds=("daily", "weekly", "monthly")):
+    if "daily" in kinds:
+        # Yesterday's games, from 11am ET. Only on the day itself, so a restart never posts a stale one.
+        day = today - timedelta(days=1)
+        due = forced or now.hour >= DAILY_HOUR_ET
+        if due and (forced or day.isoformat() not in state.get("daily", {})):
+            do_leaderboard("daily", day.isoformat(), f"Daily GAR leaders · {day.strftime('%b')} {day.day}",
+                           day, day, state, x)
     if "weekly" in kinds:
         sunday = today - timedelta(days=today.weekday() + 1)
         w = (sunday - timedelta(days=6), sunday) if forced else due_weekly(today, now)
@@ -658,9 +665,9 @@ def run(task, date_override, only_team):
                 attempt(f"games {d}", do_games, d.isoformat(), state, x, renderer,
                         forced=forced, only_team=only_team)
 
-        if task in ("auto", "weekly", "monthly"):
+        if task in ("auto", "daily", "weekly", "monthly"):
             attempt("leaderboards", leaderboards, today, now, state, x, forced=forced,
-                    kinds=("weekly", "monthly") if task == "auto" else (task,))
+                    kinds=("daily", "weekly", "monthly") if task == "auto" else (task,))
     finally:
         renderer.close()
 
@@ -681,9 +688,10 @@ def run(task, date_override, only_team):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--task", default=os.environ.get("TASK") or "auto",
-                    choices=["auto", "games", "weekly", "monthly", "watch"])
+                    choices=["auto", "games", "daily", "weekly", "monthly", "watch"])
     ap.add_argument("--date", default=os.environ.get("DATE_OVERRIDE") or "",
-                    help="YYYY-MM-DD. games: that night's games. weekly/monthly: treat this as today.")
+                    help="YYYY-MM-DD. games: that night's games. daily/weekly/monthly: treat this as today "
+                         "(so daily shows the day before).")
     ap.add_argument("--team", default=os.environ.get("TEAM") or "",
                     help="Only this team's game summary, e.g. WSH (for testing).")
     args = ap.parse_args()
