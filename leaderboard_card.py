@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Weekly / monthly WAR leaderboard graphic in pasttheeyetest.com's style.
+"""Daily (GAR) / weekly / monthly (WAR) leaderboard graphic in pasttheeyetest.com's style.
 
 Python gathers the numbers and fills an HTML template; headless Chrome (Playwright) renders
 it to a PNG at 2x. Fonts, colors, the Ice -> Fire percentile scale and the WAR breakdown
@@ -7,6 +7,7 @@ colors are copied from the site so the graphic matches the game cards.
 
     python leaderboard_card.py weekly 2026-11-30 2026-12-06   -> leaderboard_weekly_2026-11-30.png
     python leaderboard_card.py monthly 2026-11-01 2026-11-30  -> leaderboard_monthly_2026-11.png
+    python leaderboard_card.py daily 2026-12-10               -> leaderboard_daily_2026-12-10.png
 """
 
 import html
@@ -149,10 +150,10 @@ def rank(players, min_gp):
                              ("G", GOALIE_COLS, TOP_GOALIES)):
         pool = [p for p in players if p["group"] == group and p["gp"] >= min_gp]
         for p in pool:
-            p["war"] = p["gar"] / GOALS_PER_WIN
+            p["war"] = p["gar"] / UNIT["per"]
             for _, k, _ in cols:
-                p[f"part_{k}"] = p["parts"].get(k, 0.0) / GOALS_PER_WIN
-        for k in ["war", "sv_pct", "xgf_pct"] + [f"part_{k}" for _, k, _ in cols]:
+                p[f"part_{k}"] = p["parts"].get(k, 0.0) / UNIT["per"]
+        for k in ["war", "gsax", "xgf_pct"] + [f"part_{k}" for _, k, _ in cols]:
             vals = [p[k] for p in pool if p.get(k) is not None]
             for p in pool:
                 p[f"{k}_p"] = percentile(p[k], vals) if p.get(k) is not None else None
@@ -183,7 +184,13 @@ def who(p, pos):
           </div>"""
 
 
+SHOW_GAMES = {"on": True}      # the daily graphic hides the GAMES column (it's always 1)
 DIGITS = {"value": 2}          # decimals in the component cells (3 for weekly, where values are small)
+UNIT = {"name": "WAR", "per": 6.04}   # daily uses GAR (per = 1); weekly / monthly use WAR (GAR / 6.04)
+
+
+def signed2(v):
+    return "0.00" if abs(v) < 0.005 else f"{v:+.2f}"
 
 
 def signed(v):
@@ -200,8 +207,8 @@ def rows_html(rows, cols, goalie):
     out = []
     for i, p in enumerate(rows, 1):
         if goalie:
-            stat = f"{p['sv_pct']:.3f}".lstrip("0") if p["sv_pct"] is not None else "–"
-            stat_p = p["sv_pct_p"]
+            stat = signed2(p["gsax"])          # overall goals saved above expected
+            stat_p = p["gsax_p"]
         else:
             stat = f"{p['xgf_pct']:.0f}%" if p["xgf_pct"] is not None else "–"
             stat_p = p["xgf_pct_p"]
@@ -209,8 +216,8 @@ def rows_html(rows, cols, goalie):
         <div class="row" style="{grid(cols)}">
           <div class="rk">{i}</div>
           {who(p, "G" if goalie else POS.get(p['pos'], p['pos']))}
-          <div class="num">{p['gp']}</div>
-          <div class="num cell" style="{cell_style(stat_p)}">{stat}</div>
+          {f'<div class="num">{p["gp"]}</div>' if SHOW_GAMES["on"] else ""}
+          <div class="{'hc' if goalie else 'num cell'}" style="{cell_style(stat_p)}">{stat}</div>
           {heat(p, cols)}
           <div class="gar">{p['war']:+.2f}</div>
         </div>""")
@@ -222,14 +229,22 @@ HEAT_W = len(SKATER_COLS) * CELL_W + (len(SKATER_COLS) - 1) * GAP   # goalie cel
 
 
 def grid(cols):
-    cw = (HEAT_W - (len(cols) - 1) * GAP) / len(cols)
-    return f"grid-template-columns:40px 290px 72px 76px repeat({len(cols)},{cw:.1f}px) 104px"
+    heat_w = HEAT_W + (0 if SHOW_GAMES["on"] else 72 + GAP)   # without GAMES, the cells take its space
+    games = "72px " if SHOW_GAMES["on"] else ""
+    if cols is GOALIE_COLS:
+        # Goalies: the GSAX cell and the component cells all share the space equally.
+        n = len(cols) + 1
+        cw = (76 + GAP + heat_w - (n - 1) * GAP) / n
+        return f"grid-template-columns:40px 290px {games}repeat({n},{cw:.1f}px) 104px"
+    cw = (heat_w - (len(cols) - 1) * GAP) / len(cols)
+    return f"grid-template-columns:40px 290px {games}76px repeat({len(cols)},{cw:.1f}px) 104px"
 
 
 def col_heads(cols, stat_label):
     """The spelled-out column labels."""
-    heads = (f'<div>#</div><div class="l">PLAYER</div><div>GAMES</div><div>{stat_label}</div>'
-             + "".join(f"<div>{h}</div>" for _, _, h in cols) + "<div>WAR</div>")
+    games = "<div>GAMES</div>" if SHOW_GAMES["on"] else ""
+    heads = (f'<div>#</div><div class="l">PLAYER</div>{games}<div>{stat_label}</div>'
+             + "".join(f"<div>{h}</div>" for _, _, h in cols) + f"<div>{UNIT['name']}</div>")
     return f'<div class="grid colhead" style="{grid(cols)}">{heads}</div>'
 
 
@@ -297,18 +312,18 @@ body{{background:{t['bg']};font-family:'Pliant',sans-serif;color:{t['text']};wid
   <div class="head">
     <div>
       <div class="title">{esc(title)}</div>
-      <div class="period">{esc(period)} · ranked by total wins above replacement</div>
+      <div class="period">{esc(period)}</div>
     </div>
     <div class="brandlogo"><img src="{SITE}/logo.jpg"></div>
   </div>
   <div class="body">
     {section("Forwards", "forwards", fw, n_fw, SKATER_COLS, "xGF%", False, first=True)}
     {section("Defensemen", "defensemen", dm, n_dm, DEFENSE_COLS, "xGF%", False)}
-    {section("Goalies", "goalies", gl, n_gl, GOALIE_COLS, "SV%", True)}
+    {section("Goalies", "goalies", gl, n_gl, GOALIE_COLS, "GSAX", True)}
 
   </div>
-  <div class="scale">Worse <div class="ramp"></div> Better · each cell is a WAR component, in wins, colored against every qualified player at the same position</div>
-  <div class="foot"><span>Created by: @PastTheEyeTest on X</span><span>Data: NHL API · wins above replacement · expected goals</span></div>
+  <div class="scale">Worse <div class="ramp"></div> Better · each cell is a {UNIT['name']} component, in {"goals" if UNIT['name'] == "GAR" else "wins"}, colored against every qualified player at the same position</div>
+  <div class="foot"><span>Created by: @PastTheEyeTest on X</span><span>Data: NHL API · {"goals" if UNIT['name'] == "GAR" else "wins"} above replacement · expected goals</span></div>
 </div></body></html>"""
 
 
@@ -331,21 +346,30 @@ def render(html_text, out_png):
 
 def make(kind, start, end, out_png=None):
     players, season = collect(start, end)
-    min_gp = 2 if kind == "weekly" else 5
-    DIGITS["value"] = 3 if kind == "weekly" else 2
-    sections = rank(players, min_gp)
-    if kind == "weekly":
-        title = "Weekly WAR Leaders"
-        period = f"{start.strftime('%b')} {start.day} – {end.strftime('%b')} {end.day}, {end.year}"
+    min_gp = {"daily": 1, "weekly": 2, "monthly": 5}[kind]
+    SHOW_GAMES["on"] = kind != "daily"
+    if kind == "daily":
+        UNIT.update(name="GAR", per=1.0)
+        DIGITS["value"] = 2
+        title = "Daily GAR Leaders"
+        period = f"{start.strftime('%A, %B')} {start.day}, {start.year}"
     else:
-        title = f"{start.strftime('%B')} WAR Leaders"
-        period = f"{start.strftime('%B %Y')}"
-    out_png = out_png or f"leaderboard_{kind}_{start.isoformat() if kind == 'weekly' else start.strftime('%Y-%m')}.png"
+        UNIT.update(name="WAR", per=GOALS_PER_WIN)
+        DIGITS["value"] = 3 if kind == "weekly" else 2
+        if kind == "weekly":
+            title = "Weekly WAR Leaders"
+            period = f"{start.strftime('%b')} {start.day} – {end.strftime('%b')} {end.day}, {end.year}"
+        else:
+            title = f"{start.strftime('%B')} WAR Leaders"
+            period = f"{start.strftime('%B %Y')}"
+    sections = rank(players, min_gp)
+    out_png = out_png or f"leaderboard_{kind}_{start.strftime('%Y-%m') if kind == 'monthly' else start.isoformat()}.png"
     if not any(rows for rows, _ in sections):
         return None, sections
-    return render(page("Weekly" if kind == "weekly" else "Monthly", title, period, sections, season), out_png), sections
+    return render(page(kind.title(), title, period, sections, season), out_png), sections
 
 
 if __name__ == "__main__":
-    kind, a, b = sys.argv[1], date.fromisoformat(sys.argv[2]), date.fromisoformat(sys.argv[3])
+    kind, a = sys.argv[1], date.fromisoformat(sys.argv[2])
+    b = date.fromisoformat(sys.argv[3]) if len(sys.argv) > 3 else a
     print(make(kind, a, b)[0])
