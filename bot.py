@@ -8,8 +8,9 @@ What it does, each time GitHub runs it:
      In "watch" mode it runs around the clock: it checks the site every minute, so each team
      posts within about a minute of its card going final, and before GitHub's 6-hour limit it
      starts its own replacement. Scheduled starts in bot.yml are only a backup.
-  2. Weekly leaders (Mondays, from 10am ET): total GAR leaders for the past Mon-Sun.
-  3. Monthly leaders (the 1st, from 10am ET): total GAR leaders for the past month.
+  2. Weekly leaders (Mondays, from 10am ET): a WAR leaderboard graphic (leaderboard_card.py)
+     for the past Mon-Sun: top 5 forwards, defensemen and goalies.
+  3. Monthly leaders (the 1st, from 10am ET): the same graphic for the past month.
 
 Everything is idempotent: what has been posted is recorded in state.json, so running
 it every 15 minutes never double-posts.
@@ -37,6 +38,7 @@ CARD_THEME = "light"                           # "light" or "dark" game card ima
 X_API = "https://api.x.com/2"
 
 SITE_GAME_TYPES = {"02", "03"}  # from game_id (e.g. 2026020468): 01 preseason, 02 regular season, 03 playoffs
+GOALS_PER_WIN = 6.04         # the site's GAR -> WAR conversion; leaderboards are in WAR
 TOP_SKATERS = 10             # weekly / monthly skater leaders (fewer if it won't fit)
 TOP_GOALIES = 5              # weekly / monthly goalie leaders
 LEADERBOARD_HOUR_ET = 10     # weekly / monthly posts go out from this hour on
@@ -524,21 +526,55 @@ def gar_totals(start, end):
 def leader_posts(title, totals):
     skaters = sorted((t for t in totals.values() if t["pos"] != "G"), key=lambda t: t["gar"], reverse=True)
     goalies = sorted((t for t in totals.values() if t["pos"] == "G"), key=lambda t: t["gar"], reverse=True)
-    line = lambda i, t: f"{i}. {t['full']} ({t['team']}) {t['gar']:+.2f} · {t['gp']} GP"
-    s = fit(f"📊 {title}: skaters\nTotal GAR (goals above replacement)\n",
+    line = lambda i, t: f"{i}. {t['full']} ({t['team']}) {t['gar'] / GOALS_PER_WIN:+.2f} WAR · {t['gp']} GP"
+    s = fit(f"📊 {title}: skaters\nTotal WAR (wins above replacement)\n",
             [line(i, t) for i, t in enumerate(skaters[:TOP_SKATERS], 1)])
     g = fit(f"📊 {title}: goalies\n", [line(i, t) for i, t in enumerate(goalies[:TOP_GOALIES], 1)])
     return [p for p in (s, g) if p]
+
+
+def leaderboard_caption(kind, start, end, sections):
+    """e.g. "Weekly WAR leaders: Nov 30 – Dec 6" plus the top forward, defenseman and goalie."""
+    if kind == "weekly":
+        head = f"Weekly WAR leaders: {short_range(start, end).replace('–', ' – ')}"
+    else:
+        head = f"{start.strftime('%B')} WAR leaders"
+    lines = [head, ""]
+    for label, (rows, _) in zip(("Top forward", "Top defenseman", "Top goalie"), sections):
+        if rows:
+            p = rows[0]
+            lines.append(f"{label}: {p['full']} ({p['team']}), {p['war']:+.2f} WAR")
+    return fit(lines[0] + "\n", lines[2:]) or lines[0]
 
 
 def do_leaderboard(kind, key, title, start, end, state, x):
     book = state.setdefault(kind, {})
     if key in book:
         return
-    totals = gar_totals(start, end)
-    if totals is None:
+    idx = get_json(f"{SITE_DATA}/index.json", fresh=True)
+    if any(start.isoformat() <= p <= end.isoformat() for p in idx.get("pending", [])):
         log(f"{kind} {key}: site still has pending dates in {start}..{end}, waiting.")
         return
+
+    # The graphic (leaderboard_card.py). If it can't be made, fall back to the text posts.
+    try:
+        import leaderboard_card
+        os.makedirs(PREVIEW_DIR, exist_ok=True)
+        out = os.path.join(PREVIEW_DIR, f"leaderboard_{kind}_{key}.png")
+        png, sections = leaderboard_card.make(kind, start, end, out)
+        if not png:
+            log(f"{kind} {key}: no games in {start}..{end}, nothing to post.")
+            book[key] = "none"
+        else:
+            book[key] = x.post(leaderboard_caption(kind, start, end, sections), image=shrink_if_needed(png))
+        save_state(state)
+        return
+    except SystemExit:
+        raise
+    except Exception as e:
+        log(f"{kind} {key}: couldn't make the leaderboard graphic ({str(e).splitlines()[0]}); posting text instead.")
+
+    totals = gar_totals(start, end)
     posts = leader_posts(title, totals) if totals else []
     if posts:
         book[key] = x.thread(posts)
@@ -571,14 +607,14 @@ def leaderboards(today, now, state, x, forced=False, kinds=("weekly", "monthly")
         if w and (forced or w[0].isoformat() not in state.get("weekly", {})):
             start, end = w
             do_leaderboard("weekly", start.isoformat(),
-                           f"Weekly GAR leaders · {short_range(start, end)}", start, end, state, x)
+                           f"Weekly WAR leaders · {short_range(start, end)}", start, end, state, x)
     if "monthly" in kinds:
         last = today.replace(day=1) - timedelta(days=1)
         m = (last.replace(day=1), last) if forced else due_monthly(today, now)
         if m and (forced or m[0].strftime("%Y-%m") not in state.get("monthly", {})):
             start, end = m
             do_leaderboard("monthly", start.strftime("%Y-%m"),
-                           f"{start.strftime('%B')} GAR leaders", start, end, state, x)
+                           f"{start.strftime('%B')} WAR leaders", start, end, state, x)
 
 
 # ---------------------------------------------------------------- main
